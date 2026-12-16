@@ -12,7 +12,26 @@ import (
 	"time"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/decimal"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding"
 )
+
+// newWriteOrderDir returns a new unique directory for a storage.
+//
+// The directory is unique per call and absolute, so the concurrently running test processes
+// (for example, in the same working directory) cannot interfere with the storage files.
+func newWriteOrderDir(t *testing.T) string {
+	t.Helper()
+	path, err := os.MkdirTemp("", "vm-write-order-")
+	if err != nil {
+		t.Fatalf("cannot create a temporary directory: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatalf("cannot remove the temporary directory %q: %s", path, err)
+		}
+	})
+	return path
+}
 
 // newWriteOrderRows returns rows for the metricGroup, where every value is written
 // at the timestamp ts+offsets[i].
@@ -105,7 +124,7 @@ func assertWriteOrderSamples(t *testing.T, s *Storage, metricGroup string, tr Ti
 // so the last written sample can be selected among the samples with the same timestamp.
 func TestStorageDedupKeepsLastWrittenSample(t *testing.T) {
 	defer SetDedupInterval(0)
-	defer os.RemoveAll(t.Name())
+	root := newWriteOrderDir(t)
 
 	// The samples are located in the past.
 	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
@@ -127,8 +146,7 @@ func TestStorageDedupKeepsLastWrittenSample(t *testing.T) {
 		} else {
 			SetDedupInterval(0)
 		}
-		path := fmt.Sprintf("%s/%d", t.Name(), caseNum)
-		defer os.RemoveAll(path)
+		path := fmt.Sprintf("%s/%d", root, caseNum)
 		timestampsExpected := make([]int64, len(offsetsExpected))
 		for i, offset := range offsetsExpected {
 			timestampsExpected[i] = ts + offset
@@ -213,7 +231,6 @@ func TestStorageDedupKeepsLastWrittenSample(t *testing.T) {
 // after the data are persisted to disk and after the merge.
 func TestStorageReadsWriteOrderFromManyBlocks(t *testing.T) {
 	defer SetDedupInterval(0)
-	defer os.RemoveAll(t.Name())
 	SetDedupInterval(time.Second)
 
 	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
@@ -222,7 +239,7 @@ func TestStorageReadsWriteOrderFromManyBlocks(t *testing.T) {
 		Retention:       time.Hour,
 		FutureRetention: time.Duration(math.MaxInt64),
 	}
-	path := t.Name()
+	path := newWriteOrderDir(t)
 	const series = 300
 
 	// Every series has its own block with 3 samples: two samples at the same timestamp
@@ -294,7 +311,6 @@ func TestStorageReadsWriteOrderFromManyBlocks(t *testing.T) {
 // and that the samples in them are treated as the oldest ones.
 func TestStorageReadsPartsWithoutWriteSeqs(t *testing.T) {
 	defer SetDedupInterval(0)
-	defer os.RemoveAll(t.Name())
 	SetDedupInterval(time.Second)
 
 	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
@@ -303,7 +319,7 @@ func TestStorageReadsPartsWithoutWriteSeqs(t *testing.T) {
 		Retention:       time.Hour,
 		FutureRetention: time.Duration(math.MaxInt64),
 	}
-	path := t.Name()
+	path := newWriteOrderDir(t)
 
 	// Write the sample 5 and persist it to disk.
 	s := MustOpenStorage(path, opts)
@@ -336,7 +352,21 @@ func TestStorageReadsPartsWithoutWriteSeqs(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("cannot remove the write sequence numbers from the parts: %s", err)
+		// Dump the persisted parts, so the origin of the part without the write sequence numbers
+		// can be found from the test log.
+		var sb strings.Builder
+		_ = filepath.Walk(metadataPath, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return nil
+			}
+			fmt.Fprintf(&sb, "\n  %s (%d bytes)", path, info.Size())
+			if info.Name() == "metadata.json" {
+				metadata, _ := os.ReadFile(path)
+				sb.WriteString(": " + string(metadata))
+			}
+			return nil
+		})
+		t.Fatalf("cannot remove the write sequence numbers from the parts: %s\nparts on disk:%s", err, sb.String())
 	}
 
 	// The sample without the write sequence number is the oldest one, so any other sample
@@ -367,4 +397,198 @@ func TestStorageReadsPartsWithoutWriteSeqs(t *testing.T) {
 		t.Fatalf("unexpected value after the merge; got %v; want 2", value)
 	}
 
+}
+
+// assertPartsContainWriteSeqs verifies that every part on disk contains the write sequence numbers:
+// the part header has the HasWriteSeqs flag, the seqs file exists and its directory matches
+// the number of the blocks in the part.
+func assertPartsContainWriteSeqs(t *testing.T, path string) {
+	t.Helper()
+	parts := 0
+	metadataPath := filepath.Join(path, "data")
+	err := filepath.Walk(metadataPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if info.Name() != "metadata.json" || strings.Contains(path, "indexdb") {
+			return nil
+		}
+		parts++
+		partPath := filepath.Dir(path)
+		metadata, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(metadata), `"hasWriteSeqs":true`) {
+			return fmt.Errorf("part %q has no write sequence numbers flag in %s", partPath, metadata)
+		}
+		var ph partHeader
+		ph.MustReadMetadata(partPath)
+		seqs, err := os.ReadFile(filepath.Join(partPath, seqsFilename))
+		if err != nil {
+			return fmt.Errorf("cannot read the seqs file in %q: %w", partPath, err)
+		}
+		if len(seqs) < seqsFooterSize {
+			return fmt.Errorf("the seqs file in %q is too small: %d bytes", partPath, len(seqs))
+		}
+		footer := seqs[len(seqs)-seqsFooterSize:]
+		if magic := encoding.UnmarshalUint32(footer[12:]); magic != seqsMagic {
+			return fmt.Errorf("unexpected magic in the seqs file in %q: got %x; want %x", partPath, magic, seqsMagic)
+		}
+		blocksCount := encoding.UnmarshalUint32(footer[8:])
+		if uint64(blocksCount) != ph.BlocksCount {
+			return fmt.Errorf("unexpected blocks count in the seqs file in %q: got %d; want %d", partPath, blocksCount, ph.BlocksCount)
+		}
+		directoryOffset := encoding.UnmarshalUint64(footer)
+		if uint64(blocksCount)*seqsDirEntrySize != uint64(len(seqs))-seqsFooterSize-directoryOffset {
+			return fmt.Errorf("unexpected directory size in the seqs file in %q", partPath)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("the parts on disk must contain the write sequence numbers: %s", err)
+	}
+	if parts == 0 {
+		t.Fatalf("no parts found in %q", metadataPath)
+	}
+	t.Logf("%d part(s) on disk contain the write sequence numbers", parts)
+}
+
+// TestStorageWritePathsKeepWriteSeqs verifies that the write sequence numbers are stored
+// by all the paths, which persist the samples to disk: the flush of a single in-memory part
+// to disk (it is used when the de-duplication is disabled), the merge of the in-memory parts
+// to a file part (it is used when the de-duplication is enabled) and the merge
+// of the file parts and the merge with the retention filter.
+func TestStorageWritePathsKeepWriteSeqs(t *testing.T) {
+	defer SetDedupInterval(0)
+	f := func(dedup bool) {
+		if dedup {
+			SetDedupInterval(time.Second)
+		} else {
+			SetDedupInterval(0)
+		}
+		path := newWriteOrderDir(t)
+		opts := OpenOptions{
+			Retention:       time.Hour,
+			FutureRetention: time.Duration(math.MaxInt64),
+		}
+		ts := time.Now().Add(-10 * time.Minute).UnixMilli()
+		tr := TimeRange{MinTimestamp: ts - 1, MaxTimestamp: ts + 60_000}
+		mrs := newWriteOrderRows("writeorder", ts, []int64{0, 0, 20_000}, []float64{5, 2, 1})
+
+		// The in-memory parts are persisted to disk on the storage close.
+		s := MustOpenStorage(path, opts)
+		s.AddRows(mrs, defaultPrecisionBits)
+		s.DebugFlush()
+		s.MustClose()
+		assertPartsContainWriteSeqs(t, path)
+
+		// More samples create one more file part, so the file parts are merged
+		// by the forced merge below.
+		s = MustOpenStorage(path, opts)
+		s.AddRows(newWriteOrderRows("writeorder", ts, []int64{40_000}, []float64{9}), defaultPrecisionBits)
+		s.DebugFlush()
+		s.MustClose()
+		assertPartsContainWriteSeqs(t, path)
+
+		s = MustOpenStorage(path, opts)
+		if err := s.ForceMergePartitions(""); err != nil {
+			t.Fatalf("cannot merge the partitions: %s", err)
+		}
+		s.MustClose()
+		assertPartsContainWriteSeqs(t, path)
+
+		// A sample outside the retention is stored with the longer retention, and then it is dropped
+		// by the merge with the retention filter after re-opening the storage with the shorter retention.
+		optsLongRetention := opts
+		optsLongRetention.Retention = 100 * 365 * 24 * time.Hour
+		s = MustOpenStorage(path, optsLongRetention)
+		s.AddRows(newWriteOrderRows("writeorder", ts-2*60*60_000, []int64{0}, []float64{4}), defaultPrecisionBits)
+		s.DebugFlush()
+		s.MustClose()
+		assertPartsContainWriteSeqs(t, path)
+		s = MustOpenStorage(path, opts)
+		if err := s.ForceMergePartitions(""); err != nil {
+			t.Fatalf("cannot merge the partitions with the retention filter: %s", err)
+		}
+		s.MustClose()
+		assertPartsContainWriteSeqs(t, path)
+
+		// The last written samples are selected after re-opening the storage.
+		s = MustOpenStorage(path, opts)
+		defer s.MustClose()
+		_, values := searchWriteOrderSamples(t, s, "writeorder", tr, dedup)
+		valuesExpected := []float64{5, 2, 1, 9}
+		if dedup {
+			valuesExpected = []float64{2, 1, 9}
+		}
+		// The samples at the same timestamp can be returned in any order, so compare the sorted values.
+		sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+		sort.Slice(valuesExpected, func(i, j int) bool { return valuesExpected[i] < valuesExpected[j] })
+		if len(values) != len(valuesExpected) {
+			t.Fatalf("unexpected samples after the merge; got %v; want %v", values, valuesExpected)
+		}
+		for i := range values {
+			if values[i] != valuesExpected[i] {
+				t.Fatalf("unexpected samples after the merge; got %v; want %v", values, valuesExpected)
+			}
+		}
+		// The sample outside the retention is dropped by the merge with the retention filter.
+		trOld := TimeRange{MinTimestamp: ts - 2*60*60_000 - 1, MaxTimestamp: ts - 60*60_000}
+		if _, values := searchWriteOrderSamples(t, s, "writeorder", trOld, dedup); len(values) != 0 {
+			t.Fatalf("unexpected samples outside the retention; got %v", values)
+		}
+	}
+	f(false)
+	f(true)
+}
+
+// TestBlockStreamReaderReusedWithoutWriteSeqs verifies that the block stream reader can be re-used
+// for a part without the write sequence numbers after it has read a part with them.
+func TestBlockStreamReaderReusedWithoutWriteSeqs(t *testing.T) {
+	path := newWriteOrderDir(t)
+	opts := OpenOptions{
+		Retention:       time.Hour,
+		FutureRetention: time.Duration(math.MaxInt64),
+	}
+	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
+	s := MustOpenStorage(path, opts)
+	s.AddRows(newWriteOrderRows("writeorder", ts, []int64{0}, []float64{1}), defaultPrecisionBits)
+	s.DebugFlush()
+	s.MustClose()
+
+	// Find the part with the write sequence numbers on disk.
+	var partPath string
+	err := filepath.Walk(filepath.Join(path, "data"), func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.Name() == "metadata.json" && !strings.Contains(path, "indexdb") {
+			partPath = filepath.Dir(path)
+		}
+		return err
+	})
+	if err != nil || partPath == "" {
+		t.Fatalf("cannot find the part on disk: path=%q, err=%v", partPath, err)
+	}
+
+	// A single reader is used for both parts, so it isn't returned to the pool
+	// (putBlockStreamReader closes it).
+	bsr := getBlockStreamReader()
+
+	// Read the part with the write sequence numbers.
+	bsr.MustInitFromFilePart(partPath)
+	if bsr.seqsReader == nil {
+		t.Fatalf("the seqs file must be opened for the part %q", partPath)
+	}
+	bsr.MustClose()
+
+	// The same reader is used for an in-memory part without the write sequence numbers.
+	mp := getInmemoryPart()
+	defer putInmemoryPart(mp)
+	mp.InitFromRows([]rawRow{{Timestamp: ts, Value: 1, PrecisionBits: 64}})
+	// Emulate a part without the write sequence numbers (for example, written by the original binary).
+	mp.ph.HasWriteSeqs = false
+	bsr.MustInitFromInmemoryPart(mp)
+	if bsr.seqsReader != nil {
+		t.Fatalf("the seqs reader must not be set for the part without the write sequence numbers")
+	}
+	bsr.MustClose()
 }

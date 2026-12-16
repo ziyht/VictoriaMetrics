@@ -82,6 +82,9 @@ func (bsr *blockStreamReader) reset() {
 	bsr.timestampsReader = nil
 	bsr.valuesReader = nil
 	bsr.indexReader = nil
+	// The seqs reader must be reset too, since it is set only for the parts with the write sequence
+	// numbers. Otherwise, the reader from the previously read part is closed for the second time.
+	bsr.seqsReader = nil
 
 	bsr.mrs = bsr.mrs[:0]
 	bsr.mr = nil
