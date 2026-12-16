@@ -31,6 +31,12 @@ type partHeader struct {
 
 	// MinDedupInterval is minimal dedup interval in milliseconds across all the blocks in the part.
 	MinDedupInterval int64
+
+	// HasWriteSeqs is set to true if the values file in the part contains
+	// the write sequence numbers for the samples after every values block
+	// (the sequence numbers can be empty for some blocks).
+	// See blockStreamWriter.WriteExternalBlock for details.
+	HasWriteSeqs bool `json:"hasWriteSeqs,omitempty"`
 }
 
 // String returns string representation of ph.
@@ -45,6 +51,7 @@ func (ph *partHeader) Reset() {
 	ph.MinTimestamp = (1 << 63) - 1
 	ph.MaxTimestamp = -1 << 63
 	ph.MinDedupInterval = 0
+	ph.HasWriteSeqs = false
 }
 
 func (ph *partHeader) readMinDedupInterval(partPath string) error {

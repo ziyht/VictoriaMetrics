@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sync"
 
@@ -28,6 +29,11 @@ type Block struct {
 	timestamps []int64
 	values     []int64
 
+	// seqs contains write sequence numbers for the values. It is nil if the write order
+	// isn't known for the block (for example, for blocks written before the write order
+	// was tracked). A nil seqs is equivalent to zero sequence numbers, i.e. the oldest samples.
+	seqs []uint64
+
 	// Marshaled representation of block header.
 	headerData []byte
 
@@ -36,6 +42,12 @@ type Block struct {
 
 	// Marshaled representation of values.
 	valuesData []byte
+
+	// Marshaled representation of seqs. It is empty if the write order isn't known for the block.
+	seqsData []byte
+
+	// tmpBuf is used for marshaling seqs.
+	tmpBuf []byte
 }
 
 // Reset resets b.
@@ -44,10 +56,13 @@ func (b *Block) Reset() {
 	b.nextIdx = 0
 	b.timestamps = b.timestamps[:0]
 	b.values = b.values[:0]
+	b.seqs = b.seqs[:0]
 
 	b.headerData = b.headerData[:0]
 	b.timestampsData = b.timestampsData[:0]
 	b.valuesData = b.valuesData[:0]
+	b.seqsData = b.seqsData[:0]
+	b.tmpBuf = b.tmpBuf[:0]
 }
 
 // CopyFrom copies src to b.
@@ -56,10 +71,51 @@ func (b *Block) CopyFrom(src *Block) {
 	b.nextIdx = 0
 	b.timestamps = append(b.timestamps[:0], src.timestamps[src.nextIdx:]...)
 	b.values = append(b.values[:0], src.values[src.nextIdx:]...)
+	b.seqs = append(b.seqs[:0], src.seqsRemaining()...)
 
 	b.headerData = append(b.headerData[:0], src.headerData...)
 	b.timestampsData = append(b.timestampsData[:0], src.timestampsData...)
 	b.valuesData = append(b.valuesData[:0], src.valuesData...)
+	b.seqsData = append(b.seqsData[:0], src.seqsData...)
+}
+
+// seqsRemaining returns the write sequence numbers for the rows, which aren't read yet from b.
+//
+// nil is returned if the write order isn't known for them.
+func (b *Block) seqsRemaining() []uint64 {
+	if len(b.seqs) == 0 {
+		return nil
+	}
+	return b.seqs[b.nextIdx:]
+}
+
+// appendRowsFrom appends all the unread rows from ib to b.
+func (b *Block) appendRowsFrom(ib *Block) {
+	b.appendRowsRange(ib, len(ib.timestamps))
+}
+
+// appendRowsRange appends rows [ib.nextIdx ... iEnd) from ib to b.
+func (b *Block) appendRowsRange(ib *Block, iEnd int) {
+	b.timestamps = append(b.timestamps, ib.timestamps[ib.nextIdx:iEnd]...)
+	b.values = append(b.values, ib.values[ib.nextIdx:iEnd]...)
+
+	seqs := ib.seqsRemaining()
+	if len(seqs) == 0 {
+		if len(b.seqs) == 0 {
+			// The write order isn't known for the rows in ib and in b.
+			return
+		}
+		// The write order is known for the rows in b, but it is unknown for the rows in ib.
+		// Add zero sequence numbers for them, i.e. treat them as the oldest ones.
+		b.seqs = append(b.seqs, make([]uint64, iEnd-ib.nextIdx)...)
+		return
+	}
+	if len(b.seqs) == 0 {
+		// The write order is known for the rows in ib, but it is unknown for the rows in b.
+		// Add zero sequence numbers for them, i.e. treat them as the oldest ones.
+		b.seqs = append(b.seqs, make([]uint64, len(b.values)-(iEnd-ib.nextIdx))...)
+	}
+	b.seqs = append(b.seqs, seqs[:iEnd-ib.nextIdx]...)
 }
 
 func getBlock() *Block {
@@ -89,12 +145,25 @@ func (b *Block) RowsCount() int {
 
 // Init initializes b with the given tsid, timestamps, values and scale.
 func (b *Block) Init(tsid *TSID, timestamps, values []int64, scale int16, precisionBits uint8) {
+	b.init(tsid, timestamps, values, nil, scale, precisionBits)
+}
+
+// init initializes b with the given tsid, timestamps, values, seqs and scale.
+//
+// seqs contains write sequence numbers for the values. It may be nil, if the write order isn't known.
+func (b *Block) init(tsid *TSID, timestamps, values []int64, seqs []uint64, scale int16, precisionBits uint8) {
 	b.Reset()
 	b.bh.TSID = *tsid
 	b.bh.Scale = scale
 	b.bh.PrecisionBits = precisionBits
 	b.timestamps = append(b.timestamps[:0], timestamps...)
 	b.values = append(b.values[:0], values...)
+	if len(seqs) > 0 {
+		if len(seqs) != len(values) {
+			logger.Panicf("BUG: the number of seqs must match the number of values; got %d vs %d", len(seqs), len(values))
+		}
+		b.seqs = append(b.seqs[:0], seqs...)
+	}
 	if len(b.timestamps) > 0 {
 		b.fixupTimestamps()
 	}
@@ -169,11 +238,18 @@ func (b *Block) deduplicateSamplesDuringMerge() {
 		return
 	}
 	srcValues := b.values[b.nextIdx:]
-	timestamps, values := deduplicateSamplesDuringMerge(srcTimestamps, srcValues, dedupInterval)
+	var srcSeqs []uint64
+	if len(b.seqs) > 0 {
+		srcSeqs = b.seqs[b.nextIdx:]
+	}
+	timestamps, values, seqs := deduplicateSamplesDuringMerge(srcTimestamps, srcValues, srcSeqs, dedupInterval)
 	dedups := len(srcTimestamps) - len(timestamps)
 	dedupsDuringMerge.Add(uint64(dedups))
 	b.timestamps = b.timestamps[:b.nextIdx+len(timestamps)]
 	b.values = b.values[:b.nextIdx+len(values)]
+	if len(b.seqs) > 0 {
+		b.seqs = b.seqs[:b.nextIdx+len(seqs)]
+	}
 }
 
 var dedupsDuringMerge atomicutil.Uint64
@@ -231,6 +307,9 @@ func (b *Block) MarshalData(timestampsBlockOffset, valuesBlockOffset uint64) ([]
 	b.bh.ValuesBlockOffset = valuesBlockOffset
 	b.bh.ValuesBlockSize = uint32(len(b.valuesData))
 	b.values = b.values[:0]
+	b.seqsData = marshalSeqs(b.seqsData[:0], b.tmpBuf[:0], b.seqsRemaining())
+	b.tmpBuf = b.tmpBuf[:0]
+	b.seqs = b.seqs[:0]
 
 	b.timestampsData, b.bh.TimestampsMarshalType, b.bh.MinTimestamp = encoding.MarshalTimestamps(b.timestampsData[:0], timestamps, b.bh.PrecisionBits)
 	b.bh.TimestampsBlockOffset = timestampsBlockOffset
@@ -292,9 +371,70 @@ func (b *Block) UnmarshalData() error {
 		return fmt.Errorf("timestamps and values count mismatch; got %d vs %d", len(b.timestamps), len(b.values))
 	}
 
+	if len(b.seqsData) > 0 {
+		seqs, err := unmarshalSeqs(b.seqs[:0], b.seqsData, int(b.bh.RowsCount))
+		if err != nil {
+			return fmt.Errorf("cannot unmarshal seqs: %w", err)
+		}
+		b.seqs = seqs
+		b.seqsData = b.seqsData[:0]
+	}
+
 	b.nextIdx = 0
 
 	return nil
+}
+
+// marshalSeqs appends marshaled seqs to dst and returns the result.
+//
+// The seqs are encoded as zig-zag varint deltas in tmp and are compressed with zstd.
+// Nothing is appended if all the seqs are zero, i.e. the write order isn't known.
+//
+// tmp is used as a scratch buffer for the uncompressed seqs. It must not overlap with dst,
+// since the compressed data are appended to dst.
+func marshalSeqs(dst, tmp []byte, seqs []uint64) []byte {
+	hasSeqs := false
+	for _, seq := range seqs {
+		if seq != 0 {
+			hasSeqs = true
+			break
+		}
+	}
+	if !hasSeqs {
+		return dst
+	}
+
+	seqPrev := uint64(0)
+	for _, seq := range seqs {
+		d := int64(seq - seqPrev)
+		seqPrev = seq
+		u := uint64(d<<1) ^ uint64(d>>63)
+		tmp = binary.AppendUvarint(tmp, u)
+	}
+	return encoding.CompressZSTDLevel(dst, tmp, -5)
+}
+
+// unmarshalSeqs unmarshals seqsCount seqs from src to dst and returns the result.
+func unmarshalSeqs(dst []uint64, src []byte, seqsCount int) ([]uint64, error) {
+	data, err := encoding.DecompressZSTD(nil, src)
+	if err != nil {
+		return nil, err
+	}
+	seqPrev := uint64(0)
+	for range seqsCount {
+		u, nSize := binary.Uvarint(data)
+		if nSize <= 0 {
+			return nil, fmt.Errorf("cannot unmarshal seq #%d from %d bytes; got %d", len(dst), len(data), nSize)
+		}
+		data = data[nSize:]
+		d := int64(u>>1) ^ -int64(u&1)
+		seqPrev += uint64(d)
+		dst = append(dst, seqPrev)
+	}
+	if len(data) != 0 {
+		return nil, fmt.Errorf("unexpected non-empty tail left after unmarshaling %d seqs; tail length is %d bytes", seqsCount, len(data))
+	}
+	return dst, nil
 }
 
 func checkTimestampsBounds(timestamps []int64, minTimestamp, maxTimestamp int64) error {
@@ -322,13 +462,27 @@ func checkTimestampsBounds(timestamps []int64, minTimestamp, maxTimestamp int64)
 //
 // It is expected that UnmarshalData has been already called on b.
 func (b *Block) AppendRowsWithTimeRangeFilter(dstTimestamps []int64, dstValues []float64, tr TimeRange) ([]int64, []float64) {
-	timestamps, values := b.filterTimestamps(tr)
+	timestamps, values, _ := b.filterTimestamps(tr)
 	dstTimestamps = append(dstTimestamps, timestamps...)
 	dstValues = decimal.AppendDecimalToFloat(dstValues, values, b.bh.Scale)
 	return dstTimestamps, dstValues
 }
 
-func (b *Block) filterTimestamps(tr TimeRange) ([]int64, []int64) {
+// AppendRowsWithTimeRangeFilterSeq is like AppendRowsWithTimeRangeFilter, but it also appends
+// the write sequence numbers of the samples to dstSeqs. Zero is appended if the write order
+// isn't known for the sample.
+func (b *Block) AppendRowsWithTimeRangeFilterSeq(dstTimestamps []int64, dstValues []float64, dstSeqs []uint64, tr TimeRange) ([]int64, []float64, []uint64) {
+	timestamps, values, seqs := b.filterTimestamps(tr)
+	dstTimestamps = append(dstTimestamps, timestamps...)
+	dstValues = decimal.AppendDecimalToFloat(dstValues, values, b.bh.Scale)
+	for range timestamps {
+		dstSeqs = append(dstSeqs, 0)
+	}
+	copy(dstSeqs[len(dstSeqs)-len(seqs):], seqs)
+	return dstTimestamps, dstValues, dstSeqs
+}
+
+func (b *Block) filterTimestamps(tr TimeRange) ([]int64, []int64, []uint64) {
 	timestamps := b.timestamps
 
 	// Skip timestamps smaller than tr.MinTimestamp.
@@ -344,9 +498,13 @@ func (b *Block) filterTimestamps(tr TimeRange) ([]int64, []int64) {
 	}
 
 	if i == j {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return timestamps[i:j], b.values[i:j]
+	var seqs []uint64
+	if len(b.seqs) > 0 {
+		seqs = b.seqs[i:j]
+	}
+	return timestamps[i:j], b.values[i:j], seqs
 }
 
 // MarshalPortable marshals b to dst, so it could be portably migrated to other VictoriaMetrics instance.

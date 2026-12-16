@@ -48,6 +48,34 @@ type rawRow struct {
 	// 1 means max. 50% error, 2 - 25%, 3 - 12.5%, 64 means no error, i.e.
 	// Value stored without information loss.
 	PrecisionBits uint8
+
+	// Seq is the write sequence number of the row, i.e. the order in which
+	// the row was added to this storage instance. Rows with a bigger Seq
+	// are written later. It is used as the tie-breaker between samples
+	// with the same TSID and Timestamp: the last written sample wins.
+	//
+	// Seq is 0 for rows without a known write order.
+	Seq uint64
+}
+
+// nextRowSeq is used for generating write sequence numbers for rawRow.Seq.
+//
+// The counter is initialized from the current time, so it continues increasing
+// after the process restart (new rows always get bigger Seq than rows written
+// before the restart). This relies on the system clock not going back in time.
+var nextRowSeq atomicutil.Uint64
+
+func init() {
+	nextRowSeq.Store(uint64(time.Now().UnixNano()))
+}
+
+// nextSeqs reserves n sequence numbers for the rows from a single batch
+// and returns the first one.
+func nextSeqs(n int) uint64 {
+	if n == 0 {
+		return 0
+	}
+	return nextRowSeq.Add(uint64(n)) - uint64(n)
 }
 
 type rawRowsMarshaler struct {
@@ -56,6 +84,7 @@ type rawRowsMarshaler struct {
 	auxTimestamps  []int64
 	auxValues      []int64
 	auxFloatValues []float64
+	auxSeqs        []uint64
 }
 
 func (rrm *rawRowsMarshaler) reset() {
@@ -64,6 +93,7 @@ func (rrm *rawRowsMarshaler) reset() {
 	rrm.auxTimestamps = rrm.auxTimestamps[:0]
 	rrm.auxValues = rrm.auxValues[:0]
 	rrm.auxFloatValues = rrm.auxFloatValues[:0]
+	rrm.auxSeqs = rrm.auxSeqs[:0]
 }
 
 // Use sort.Interface instead of sort.Slice in order to optimize rows swap.
@@ -95,7 +125,12 @@ func (rrs *rawRowsSort) Less(i, j int) bool {
 	if ta.MetricID != tb.MetricID {
 		return ta.MetricID < tb.MetricID
 	}
-	return a.Timestamp < b.Timestamp
+	if a.Timestamp != b.Timestamp {
+		return a.Timestamp < b.Timestamp
+	}
+	// Rows with the same TSID and Timestamp are sorted in the write order,
+	// so the last written row goes last.
+	return a.Seq < b.Seq
 }
 func (rrs *rawRowsSort) Swap(i, j int) {
 	x := *rrs
@@ -137,21 +172,23 @@ func (rrm *rawRowsMarshaler) marshalToInmemoryPart(mp *inmemoryPart, rows []rawR
 		if r.TSID.MetricID == tsid.MetricID && len(rrm.auxTimestamps) < maxRowsPerBlock {
 			rrm.auxTimestamps = append(rrm.auxTimestamps, r.Timestamp)
 			rrm.auxFloatValues = append(rrm.auxFloatValues, r.Value)
+			rrm.auxSeqs = append(rrm.auxSeqs, r.Seq)
 			continue
 		}
 
 		rrm.auxValues, scale = decimal.AppendFloatToDecimal(rrm.auxValues[:0], rrm.auxFloatValues)
-		tmpBlock.Init(tsid, rrm.auxTimestamps, rrm.auxValues, scale, precisionBits)
+		tmpBlock.init(tsid, rrm.auxTimestamps, rrm.auxValues, rrm.auxSeqs, scale, precisionBits)
 		rrm.bsw.WriteExternalBlock(tmpBlock, ph, &rowsMerged)
 
 		tsid = &r.TSID
 		precisionBits = r.PrecisionBits
 		rrm.auxTimestamps = append(rrm.auxTimestamps[:0], r.Timestamp)
 		rrm.auxFloatValues = append(rrm.auxFloatValues[:0], r.Value)
+		rrm.auxSeqs = append(rrm.auxSeqs[:0], r.Seq)
 	}
 
 	rrm.auxValues, scale = decimal.AppendFloatToDecimal(rrm.auxValues[:0], rrm.auxFloatValues)
-	tmpBlock.Init(tsid, rrm.auxTimestamps, rrm.auxValues, scale, precisionBits)
+	tmpBlock.init(tsid, rrm.auxTimestamps, rrm.auxValues, rrm.auxSeqs, scale, precisionBits)
 	rrm.bsw.WriteExternalBlock(tmpBlock, ph, &rowsMerged)
 	if rowsMerged != uint64(len(rows)) {
 		logger.Panicf("BUG: unexpected rowsMerged; got %d; want %d", rowsMerged, len(rows))

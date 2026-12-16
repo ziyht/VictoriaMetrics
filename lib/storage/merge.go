@@ -144,6 +144,9 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
 		tmpBlock.nextIdx = 0
 		tmpBlock.timestamps = tmpBlock.timestamps[:maxRowsPerBlock]
 		tmpBlock.values = tmpBlock.values[:maxRowsPerBlock]
+		if len(tmpBlock.seqs) > 0 {
+			tmpBlock.seqs = tmpBlock.seqs[:maxRowsPerBlock]
+		}
 		tmpBlock.fixupTimestamps()
 		bsw.WriteExternalBlock(tmpBlock, ph, &localRowsMerged)
 	}
@@ -191,8 +194,7 @@ func mergeBlocks(ob, ib1, ib2 *Block, retentionDeadline int64, rowsDeleted *uint
 		for i < len(ib1.timestamps) && ib1.timestamps[i] <= ts2 {
 			i++
 		}
-		ob.timestamps = append(ob.timestamps, ib1.timestamps[ib1.nextIdx:i]...)
-		ob.values = append(ob.values, ib1.values[ib1.nextIdx:i]...)
+		ob.appendRowsRange(ib1, i)
 		ib1.nextIdx = i
 		if ib1.nextIdx >= len(ib1.timestamps) {
 			appendRows(ob, ib2)
@@ -220,8 +222,7 @@ func skipSamplesOutsideRetention(b *Block, retentionDeadline int64, rowsDeleted 
 }
 
 func appendRows(ob, ib *Block) {
-	ob.timestamps = append(ob.timestamps, ib.timestamps[ib.nextIdx:]...)
-	ob.values = append(ob.values, ib.values[ib.nextIdx:]...)
+	ob.appendRowsFrom(ib)
 }
 
 func unmarshalAndCalibrateScale(b1, b2 *Block) error {

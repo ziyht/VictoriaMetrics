@@ -100,7 +100,7 @@ func TestDeduplicateSamplesDuringMergeWithIdenticalTimestamps(t *testing.T) {
 		timestampsCopy := append([]int64{}, timestamps...)
 
 		dedupInterval := scrapeInterval.Milliseconds()
-		timestampsCopy, values = deduplicateSamplesDuringMerge(timestampsCopy, values, dedupInterval)
+		timestampsCopy, values, _ = deduplicateSamplesDuringMerge(timestampsCopy, values, nil, dedupInterval)
 		if !reflect.DeepEqual(timestampsCopy, timestampsExpected) {
 			t.Fatalf("invalid deduplicateSamplesDuringMerge(%v) timestamps;\ngot\n%v\nwant\n%v", timestamps, timestampsCopy, timestampsExpected)
 		}
@@ -110,7 +110,7 @@ func TestDeduplicateSamplesDuringMergeWithIdenticalTimestamps(t *testing.T) {
 
 		// Verify that the second call to deduplicateSamplesDuringMerge doesn't modify samples.
 		valuesCopy := append([]int64{}, values...)
-		timestampsCopy, valuesCopy = deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, dedupInterval)
+		timestampsCopy, valuesCopy, _ = deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, nil, dedupInterval)
 		if !reflect.DeepEqual(timestampsCopy, timestampsExpected) {
 			t.Fatalf("invalid deduplicateSamplesDuringMerge(%v) timestamps for the second call;\ngot\n%v\nwant\n%v", timestamps, timestampsCopy, timestampsExpected)
 		}
@@ -187,7 +187,7 @@ func TestDeduplicateSamplesDuringMerge(t *testing.T) {
 			values[i] = int64(i)
 		}
 		dedupInterval := scrapeInterval.Milliseconds()
-		timestampsCopy, values = deduplicateSamplesDuringMerge(timestampsCopy, values, dedupInterval)
+		timestampsCopy, values, _ = deduplicateSamplesDuringMerge(timestampsCopy, values, nil, dedupInterval)
 		if !reflect.DeepEqual(timestampsCopy, timestampsExpected) {
 			t.Fatalf("invalid deduplicateSamplesDuringMerge(%v) timestamps;\ngot\n%v\nwant\n%v", timestamps, timestampsCopy, timestampsExpected)
 		}
@@ -197,7 +197,7 @@ func TestDeduplicateSamplesDuringMerge(t *testing.T) {
 
 		// Verify that the second call to DeduplicateSamples doesn't modify samples.
 		valuesCopy := append([]int64{}, values...)
-		timestampsCopy, valuesCopy = deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, dedupInterval)
+		timestampsCopy, valuesCopy, _ = deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, nil, dedupInterval)
 		if !reflect.DeepEqual(timestampsCopy, timestampsExpected) {
 			t.Fatalf("invalid deduplicateSamplesDuringMerge(%v) timestamps for the second call;\ngot\n%v\nwant\n%v", timestamps, timestampsCopy, timestampsExpected)
 		}
@@ -296,7 +296,7 @@ func TestDeduplicateSamplesDuringMerge_KeepsFirstAndLast(t *testing.T) {
 		tsCopy := append([]int64{}, timestamps...)
 		vCopy := append([]int64{}, values...)
 
-		tsCopy, vCopy = deduplicateSamplesDuringMerge(tsCopy, vCopy, dedupInterval.Milliseconds())
+		tsCopy, vCopy, _ = deduplicateSamplesDuringMerge(tsCopy, vCopy, nil, dedupInterval.Milliseconds())
 
 		// Original boundary checks
 		if len(tsCopy) == 0 {

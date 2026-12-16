@@ -63,7 +63,7 @@ func BenchmarkDeduplicateSamplesDuringMerge(b *testing.B) {
 				for pb.Next() {
 					timestampsCopy := append(timestampsCopy[:0], timestamps...)
 					valuesCopy := append(valuesCopy[:0], values...)
-					ts, vs := deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, dedupInterval)
+					ts, vs, _ := deduplicateSamplesDuringMerge(timestampsCopy, valuesCopy, nil, dedupInterval)
 					if len(ts) == 0 || len(vs) == 0 {
 						panic(fmt.Errorf("expecting non-empty results; got\nts=%v\nvs=%v", ts, vs))
 					}

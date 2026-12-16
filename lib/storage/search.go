@@ -78,8 +78,29 @@ func (br *BlockRef) MustReadBlock(dst *Block) {
 	dst.timestampsData = bytesutil.ResizeNoCopyMayOverallocate(dst.timestampsData, int(br.bh.TimestampsBlockSize))
 	br.p.timestampsFile.MustReadAt(dst.timestampsData, int64(br.bh.TimestampsBlockOffset))
 
-	dst.valuesData = bytesutil.ResizeNoCopyMayOverallocate(dst.valuesData, int(br.bh.ValuesBlockSize))
-	br.p.valuesFile.MustReadAt(dst.valuesData, int64(br.bh.ValuesBlockOffset))
+	valuesSize := int(br.bh.ValuesBlockSize)
+	readSeqs := br.p.ph.HasWriteSeqs && isDedupEnabled()
+	if readSeqs {
+		// The write sequence numbers are stored right after the values block
+		// (see blockStreamWriter.WriteExternalBlock). Read them together with the values,
+		// so a single read is needed. The seqs are needed only for the de-duplication.
+		valuesSize += 4
+	}
+	valuesData := bytesutil.ResizeNoCopyMayOverallocate(dst.valuesData, valuesSize)
+	br.p.valuesFile.MustReadAt(valuesData, int64(br.bh.ValuesBlockOffset))
+	dst.valuesData = valuesData[:int(br.bh.ValuesBlockSize)]
+
+	if readSeqs {
+		seqsSize := encoding.UnmarshalUint32(valuesData[int(br.bh.ValuesBlockSize):])
+		if seqsSize > 2*maxBlockSize {
+			logger.Panicf("FATAL: invalid seqs block size in part %q at offset %d; got %d; it mustn't exceed %d",
+				br.p.path, br.bh.ValuesBlockOffset, seqsSize, 2*maxBlockSize)
+		}
+		if seqsSize > 0 {
+			dst.seqsData = bytesutil.ResizeNoCopyMayOverallocate(dst.seqsData, int(seqsSize))
+			br.p.valuesFile.MustReadAt(dst.seqsData, int64(br.bh.ValuesBlockOffset+uint64(br.bh.ValuesBlockSize)+4))
+		}
+	}
 }
 
 // MetricBlockRef contains reference to time series block for a single metric.

@@ -50,6 +50,9 @@ type Result struct {
 	Values     []float64
 	Timestamps []int64
 
+	// Seqs contains write sequence numbers for Values. It is empty after the de-duplication.
+	Seqs []uint64
+
 	rowsSkipped int
 }
 
@@ -57,6 +60,7 @@ func (r *Result) reset() {
 	r.MetricName.Reset()
 	r.Values = r.Values[:0]
 	r.Timestamps = r.Timestamps[:0]
+	r.Seqs = r.Seqs[:0]
 	r.rowsSkipped = 0
 }
 
@@ -606,6 +610,12 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 	if sbh.Len() == 0 {
 		return
 	}
+	for _, sb := range sbs {
+		if len(sb.Seqs) == 0 {
+			// The write order isn't known for the samples in the block.
+			sb.Seqs = make([]uint64, len(sb.Timestamps))
+		}
+	}
 	heap.Init(sbh)
 	var dedupSamples int
 	for {
@@ -614,6 +624,7 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 		if len(sbs) == 1 {
 			dst.Timestamps = append(dst.Timestamps, top.Timestamps[top.NextIdx:]...)
 			dst.Values = append(dst.Values, top.Values[top.NextIdx:]...)
+			dst.Seqs = append(dst.Seqs, top.Seqs[top.NextIdx:]...)
 			putSortBlock(top)
 			break
 		}
@@ -622,6 +633,14 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 		topNextIdx := top.NextIdx
 		if n := equalSamplesPrefix(top, sbNext); n > 0 && dedupInterval > 0 {
 			// Skip n replicated samples at top if deduplication is enabled.
+			// The skipped samples are replaced with the identical samples from sbNext.
+			// Transfer the biggest write sequence number to them, so the last written
+			// sample wins during the de-duplication.
+			for k := range n {
+				if seq := top.Seqs[topNextIdx+k]; seq > sbNext.Seqs[sbNext.NextIdx+k] {
+					sbNext.Seqs[sbNext.NextIdx+k] = seq
+				}
+			}
 			top.NextIdx = topNextIdx + n
 			dedupSamples += n
 		} else {
@@ -629,6 +648,7 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 			top.NextIdx = topNextIdx + binarySearchTimestamps(top.Timestamps[topNextIdx:], tsNext)
 			dst.Timestamps = append(dst.Timestamps, top.Timestamps[topNextIdx:top.NextIdx]...)
 			dst.Values = append(dst.Values, top.Values[topNextIdx:top.NextIdx]...)
+			dst.Seqs = append(dst.Seqs, top.Seqs[topNextIdx:top.NextIdx]...)
 		}
 		if top.NextIdx < len(top.Timestamps) {
 			heap.Fix(sbh, 0)
@@ -637,11 +657,14 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 			putSortBlock(top)
 		}
 	}
-	timestamps, values := storage.DeduplicateSamples(dst.Timestamps, dst.Values, dedupInterval)
+	// The write sequence numbers are used for choosing the last written sample
+	// among the samples with the same timestamp.
+	timestamps, values := storage.DeduplicateSamplesWithSeq(dst.Timestamps, dst.Values, dst.Seqs, dedupInterval)
 	dedupSamples += len(dst.Timestamps) - len(timestamps)
 	dedupsDuringSelect.Add(dedupSamples)
 	dst.Timestamps = timestamps
 	dst.Values = values
+	dst.Seqs = dst.Seqs[:0]
 }
 
 var dedupsDuringSelect = metrics.NewCounter(`vm_deduplicated_samples_total{type="select"}`)
@@ -694,7 +717,12 @@ func binarySearchTimestamps(timestamps []int64, ts int64) int {
 type sortBlock struct {
 	Timestamps []int64
 	Values     []float64
-	NextIdx    int
+
+	// Seqs contains write sequence numbers for Values. It is used as the tie-breaker
+	// between the samples with the same timestamp: the last written sample wins.
+	Seqs []uint64
+
+	NextIdx int
 
 	rowsSkipped int
 }
@@ -702,6 +730,7 @@ type sortBlock struct {
 func (sb *sortBlock) reset() {
 	sb.Timestamps = sb.Timestamps[:0]
 	sb.Values = sb.Values[:0]
+	sb.Seqs = sb.Seqs[:0]
 	sb.NextIdx = 0
 	sb.rowsSkipped = 0
 }
@@ -713,7 +742,7 @@ func (sb *sortBlock) unpackFrom(tmpBlock *storage.Block, tbf *tmpBlocksFile, br 
 	if err := tmpBlock.UnmarshalData(); err != nil {
 		return fmt.Errorf("cannot unmarshal block: %w", err)
 	}
-	sb.Timestamps, sb.Values = tmpBlock.AppendRowsWithTimeRangeFilter(sb.Timestamps[:0], sb.Values[:0], tr)
+	sb.Timestamps, sb.Values, sb.Seqs = tmpBlock.AppendRowsWithTimeRangeFilterSeq(sb.Timestamps[:0], sb.Values[:0], sb.Seqs[:0], tr)
 	sb.rowsSkipped = tmpBlock.RowsCount() - len(sb.Timestamps)
 	return nil
 }

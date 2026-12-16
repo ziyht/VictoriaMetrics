@@ -61,6 +61,9 @@ type blockStreamReader struct {
 	// Cursor to indexData.
 	indexCursor []byte
 
+	// seqSizeBuf is used for unmarshaling the size of the marshaled seqs for a block.
+	seqSizeBuf []byte
+
 	err error
 }
 
@@ -93,6 +96,8 @@ func (bsr *blockStreamReader) reset() {
 	bsr.compressedIndexData = bsr.compressedIndexData[:0]
 
 	bsr.indexCursor = nil
+
+	bsr.seqSizeBuf = bsr.seqSizeBuf[:0]
 
 	bsr.err = nil
 }
@@ -292,6 +297,24 @@ func (bsr *blockStreamReader) readBlock() error {
 		bsr.timestampsBlockOffset += uint64(bsr.Block.bh.TimestampsBlockSize)
 	}
 	bsr.valuesBlockOffset += uint64(bsr.Block.bh.ValuesBlockSize)
+
+	if bsr.ph.HasWriteSeqs {
+		// Read the write sequence numbers, which are stored right after the values block.
+		// See blockStreamWriter.WriteExternalBlock for the details on the layout.
+		bsr.seqSizeBuf = bytesutil.ResizeNoCopyMayOverallocate(bsr.seqSizeBuf, 4)
+		fs.MustReadData(bsr.valuesReader, bsr.seqSizeBuf)
+		seqsSize := encoding.UnmarshalUint32(bsr.seqSizeBuf)
+		if seqsSize > 2*maxBlockSize {
+			return fmt.Errorf("invalid seqs block size at block header at offset %d; got %d; it mustn't exceed %d",
+				bsr.prevIndexBlockOffset(), seqsSize, 2*maxBlockSize)
+		}
+		bsr.valuesBlockOffset += 4
+		if seqsSize > 0 {
+			bsr.Block.seqsData = bytesutil.ResizeNoCopyMayOverallocate(bsr.Block.seqsData, int(seqsSize))
+			fs.MustReadData(bsr.valuesReader, bsr.Block.seqsData)
+			bsr.valuesBlockOffset += uint64(seqsSize)
+		}
+	}
 	bsr.indexBlockHeadersCount++
 
 	return nil

@@ -39,6 +39,10 @@ type blockStreamWriter struct {
 	// since such metrics have identical timestamps.
 	prevTimestampsData        []byte
 	prevTimestampsBlockOffset uint64
+
+	// seqSizeBuf is used for marshaling the size of the marshaled seqs for a block.
+	// It is always 4 bytes long after the first block is written.
+	seqSizeBuf []byte
 }
 
 // Init initializes bsw with the given writers.
@@ -64,6 +68,8 @@ func (bsw *blockStreamWriter) reset() {
 
 	bsw.prevTimestampsData = bsw.prevTimestampsData[:0]
 	bsw.prevTimestampsBlockOffset = 0
+
+	bsw.seqSizeBuf = bsw.seqSizeBuf[:0]
 }
 
 // MustInitFromInmemoryPart initializes bsw from inmemory part.
@@ -139,6 +145,7 @@ func (bsw *blockStreamWriter) WriteExternalBlock(b *Block, ph *partHeader, rowsM
 	*rowsMerged += uint64(b.rowsCount())
 	b.deduplicateSamplesDuringMerge()
 	headerData, timestampsData, valuesData := b.MarshalData(bsw.timestampsBlockOffset, bsw.valuesBlockOffset)
+	seqsData := b.seqsData
 
 	usePrevTimestamps := len(bsw.prevTimestampsData) > 0 && bytes.Equal(timestampsData, bsw.prevTimestampsData)
 	if usePrevTimestamps {
@@ -163,7 +170,18 @@ func (bsw *blockStreamWriter) WriteExternalBlock(b *Block, ph *partHeader, rowsM
 	}
 	fs.MustWriteData(bsw.valuesWriter, valuesData)
 	bsw.valuesBlockOffset += uint64(len(valuesData))
+	// Write the write sequence numbers for the samples right after the values block:
+	// the length of the marshaled seqs (uint32) followed by the marshaled seqs.
+	// The length is always written (it can be zero for blocks without the write order),
+	// so the reader can locate the seqs of any block in the part.
+	// VictoriaMetrics without the write order tracking ignores them, since it reads
+	// only ValuesBlockSize bytes of the values block.
+	bsw.seqSizeBuf = encoding.MarshalUint32(bsw.seqSizeBuf[:0], uint32(len(seqsData)))
+	fs.MustWriteData(bsw.valuesWriter, bsw.seqSizeBuf)
+	fs.MustWriteData(bsw.valuesWriter, seqsData)
+	bsw.valuesBlockOffset += uint64(len(bsw.seqSizeBuf) + len(seqsData))
 	updatePartHeader(b, ph)
+	ph.HasWriteSeqs = true
 }
 
 var (
