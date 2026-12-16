@@ -21,6 +21,10 @@ type blockStreamWriter struct {
 	indexWriter      filestream.WriteCloser
 	metaindexWriter  filestream.WriteCloser
 
+	// seqsWriter is used for writing the write sequence numbers of the samples.
+	// See write_seqs.go for the details.
+	seqsWriter filestream.WriteCloser
+
 	mr metaindexRow
 
 	timestampsBlockOffset uint64
@@ -43,6 +47,13 @@ type blockStreamWriter struct {
 	// seqSizeBuf is used for marshaling the size of the marshaled seqs for a block.
 	// It is always 4 bytes long after the first block is written.
 	seqSizeBuf []byte
+
+	// seqsOffset is the offset of the next seqs record in the seqs file.
+	seqsOffset uint64
+
+	// seqsDir contains the directory of the seqs file (an entry per written block).
+	// See write_seqs.go for the details.
+	seqsDir []byte
 }
 
 // Init initializes bsw with the given writers.
@@ -53,6 +64,7 @@ func (bsw *blockStreamWriter) reset() {
 	bsw.valuesWriter = nil
 	bsw.indexWriter = nil
 	bsw.metaindexWriter = nil
+	bsw.seqsWriter = nil
 
 	bsw.mr.Reset()
 
@@ -70,6 +82,8 @@ func (bsw *blockStreamWriter) reset() {
 	bsw.prevTimestampsBlockOffset = 0
 
 	bsw.seqSizeBuf = bsw.seqSizeBuf[:0]
+	bsw.seqsOffset = 0
+	bsw.seqsDir = bsw.seqsDir[:0]
 }
 
 // MustInitFromInmemoryPart initializes bsw from inmemory part.
@@ -81,6 +95,7 @@ func (bsw *blockStreamWriter) MustInitFromInmemoryPart(mp *inmemoryPart, compres
 	bsw.valuesWriter = &mp.valuesData
 	bsw.indexWriter = &mp.indexData
 	bsw.metaindexWriter = &mp.metaindexData
+	bsw.seqsWriter = &mp.seqsData
 }
 
 // MustInitFromFilePart initializes bsw from a file-based part on the given path.
@@ -113,6 +128,9 @@ func (bsw *blockStreamWriter) MustInitFromFilePart(path string, nocache bool, co
 	// read after the merge.
 	pfc.Add(metaindexPath, &bsw.metaindexWriter, false)
 
+	seqsPath := filepath.Join(path, seqsFilename)
+	pfc.Add(seqsPath, &bsw.seqsWriter, nocache)
+
 	pfc.Run()
 }
 
@@ -127,6 +145,11 @@ func (bsw *blockStreamWriter) MustClose() {
 	bsw.compressedMetaindexData = encoding.CompressZSTDLevel(bsw.compressedMetaindexData[:0], bsw.metaindexData, bsw.compressLevel)
 	fs.MustWriteData(bsw.metaindexWriter, bsw.compressedMetaindexData)
 
+	// Write the directory and the footer of the seqs file.
+	fs.MustWriteData(bsw.seqsWriter, bsw.seqsDir)
+	bsw.seqSizeBuf = marshalSeqsFooter(bsw.seqSizeBuf[:0], bsw.seqsOffset, uint32(len(bsw.seqsDir)/seqsDirEntrySize))
+	fs.MustWriteData(bsw.seqsWriter, bsw.seqSizeBuf)
+
 	// Close writers in parallel in order to reduce the time needed for closing them
 	// on high-latency storage systems such as NFS or Ceph.
 	cs := []fs.MustCloser{
@@ -134,6 +157,7 @@ func (bsw *blockStreamWriter) MustClose() {
 		bsw.valuesWriter,
 		bsw.indexWriter,
 		bsw.metaindexWriter,
+		bsw.seqsWriter,
 	}
 	fs.MustCloseParallel(cs)
 
@@ -169,17 +193,16 @@ func (bsw *blockStreamWriter) WriteExternalBlock(b *Block, ph *partHeader, rowsM
 		bsw.timestampsBlockOffset += uint64(len(timestampsData))
 	}
 	fs.MustWriteData(bsw.valuesWriter, valuesData)
-	bsw.valuesBlockOffset += uint64(len(valuesData))
-	// Write the write sequence numbers for the samples right after the values block:
-	// the length of the marshaled seqs (uint32) followed by the marshaled seqs.
-	// The length is always written (it can be zero for blocks without the write order),
-	// so the reader can locate the seqs of any block in the part.
-	// VictoriaMetrics without the write order tracking ignores them, since it reads
-	// only ValuesBlockSize bytes of the values block.
+	// Write the write sequence numbers of the samples to the seqs file:
+	// the length of the marshaled seqs (uint32) followed by the marshaled seqs,
+	// and add the directory entry for the block. See write_seqs.go for the details.
+	// The seqs file isn't read by VictoriaMetrics without the write order tracking.
 	bsw.seqSizeBuf = encoding.MarshalUint32(bsw.seqSizeBuf[:0], uint32(len(seqsData)))
-	fs.MustWriteData(bsw.valuesWriter, bsw.seqSizeBuf)
-	fs.MustWriteData(bsw.valuesWriter, seqsData)
-	bsw.valuesBlockOffset += uint64(len(bsw.seqSizeBuf) + len(seqsData))
+	fs.MustWriteData(bsw.seqsWriter, bsw.seqSizeBuf)
+	fs.MustWriteData(bsw.seqsWriter, seqsData)
+	bsw.seqsDir = appendSeqsDirEntry(bsw.seqsDir, bsw.seqsOffset, uint32(len(seqsData)))
+	bsw.seqsOffset += uint64(len(bsw.seqSizeBuf) + len(seqsData))
+	bsw.valuesBlockOffset += uint64(len(valuesData))
 	updatePartHeader(b, ph)
 	ph.HasWriteSeqs = true
 }

@@ -34,6 +34,11 @@ type blockStreamReader struct {
 	valuesReader     filestream.ReadCloser
 	indexReader      filestream.ReadCloser
 
+	// seqsReader is used for reading the write sequence numbers of the samples.
+	// It is nil for the parts without the write order tracking.
+	// See write_seqs.go.
+	seqsReader filestream.ReadCloser
+
 	mrs []metaindexRow
 
 	// Points the current mr from mrs.
@@ -117,6 +122,9 @@ func (bsr *blockStreamReader) MustInitFromInmemoryPart(mp *inmemoryPart) {
 	bsr.ph = mp.ph
 	bsr.timestampsReader = mp.timestampsData.NewReader()
 	bsr.valuesReader = mp.valuesData.NewReader()
+	if mp.ph.HasWriteSeqs {
+		bsr.seqsReader = mp.seqsData.NewReader()
+	}
 	bsr.indexReader = mp.indexData.NewReader()
 
 	var err error
@@ -160,6 +168,10 @@ func (bsr *blockStreamReader) MustInitFromFilePart(path string) {
 	pfo.Add(timestampsPath, &bsr.timestampsReader, true)
 	pfo.Add(valuesPath, &bsr.valuesReader, true)
 	pfo.Add(indexPath, &bsr.indexReader, true)
+	if bsr.ph.HasWriteSeqs {
+		seqsPath := filepath.Join(path, seqsFilename)
+		pfo.Add(seqsPath, &bsr.seqsReader, true)
+	}
 
 	pfo.Run()
 }
@@ -174,6 +186,10 @@ func (bsr *blockStreamReader) MustClose() {
 		bsr.timestampsReader,
 		bsr.valuesReader,
 		bsr.indexReader,
+	}
+	// The seqs file is missing in the parts written by the binaries without the write sequence numbers.
+	if bsr.seqsReader != nil {
+		cs = append(cs, bsr.seqsReader)
 	}
 	fs.MustCloseParallel(cs)
 
@@ -299,20 +315,18 @@ func (bsr *blockStreamReader) readBlock() error {
 	bsr.valuesBlockOffset += uint64(bsr.Block.bh.ValuesBlockSize)
 
 	if bsr.ph.HasWriteSeqs {
-		// Read the write sequence numbers, which are stored right after the values block.
-		// See blockStreamWriter.WriteExternalBlock for the details on the layout.
+		// Read the write sequence numbers of the samples from the seqs file.
+		// See write_seqs.go for the details on the layout.
 		bsr.seqSizeBuf = bytesutil.ResizeNoCopyMayOverallocate(bsr.seqSizeBuf, 4)
-		fs.MustReadData(bsr.valuesReader, bsr.seqSizeBuf)
+		fs.MustReadData(bsr.seqsReader, bsr.seqSizeBuf)
 		seqsSize := encoding.UnmarshalUint32(bsr.seqSizeBuf)
 		if seqsSize > 2*maxBlockSize {
 			return fmt.Errorf("invalid seqs block size at block header at offset %d; got %d; it mustn't exceed %d",
 				bsr.prevIndexBlockOffset(), seqsSize, 2*maxBlockSize)
 		}
-		bsr.valuesBlockOffset += 4
 		if seqsSize > 0 {
 			bsr.Block.seqsData = bytesutil.ResizeNoCopyMayOverallocate(bsr.Block.seqsData, int(seqsSize))
-			fs.MustReadData(bsr.valuesReader, bsr.Block.seqsData)
-			bsr.valuesBlockOffset += uint64(seqsSize)
+			fs.MustReadData(bsr.seqsReader, bsr.Block.seqsData)
 		}
 	}
 	bsr.indexBlockHeadersCount++

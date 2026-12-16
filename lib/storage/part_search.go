@@ -39,6 +39,18 @@ type partSearch struct {
 	indexBuf           []byte
 
 	err error
+
+	// bhsBase is the ordinal number of the first block header in the index block,
+	// which is stored in bhs. The ordinal number of bhs[0] is bhsBase+bhsLen-len(bhs),
+	// since bhs is re-sliced when the headers are processed.
+	bhsBase uint32
+
+	// bhsLen is the number of the block headers in the index block, which is stored in bhs.
+	bhsLen uint32
+
+	// mrHeadersBefore is the total number of block headers in the metaindex rows,
+	// which have been already processed by nextBHS.
+	mrHeadersBefore uint32
 }
 
 func (ps *partSearch) reset() {
@@ -48,6 +60,9 @@ func (ps *partSearch) reset() {
 	ps.tsidIdx = 0
 	ps.metaindex = nil
 	ps.bhs = nil
+	ps.bhsBase = 0
+	ps.bhsLen = 0
+	ps.mrHeadersBefore = 0
 	ps.compressedIndexBuf = ps.compressedIndexBuf[:0]
 	ps.indexBuf = ps.indexBuf[:0]
 	ps.err = nil
@@ -155,11 +170,18 @@ func (ps *partSearch) nextBHS() bool {
 		}
 		// Invariant: ps.BlockRef.bh.TSID >= ps.metaindex[0].TSID
 
-		ps.metaindex = skipSmallMetaindexRows(ps.metaindex, &ps.BlockRef.bh.TSID)
+		// Account the block headers from the skipped metaindex rows.
+		n := len(ps.metaindex)
+		skipped := skipSmallMetaindexRows(ps.metaindex, &ps.BlockRef.bh.TSID)
+		for i := 0; i < n-len(skipped); i++ {
+			ps.mrHeadersBefore += ps.metaindex[i].BlockHeadersCount
+		}
+		ps.metaindex = skipped
 		// Invariant: len(ps.metaindex) > 0 && ps.BlockRef.bh.TSID >= ps.metaindex[0].TSID
 
 		mr := &ps.metaindex[0]
 		ps.metaindex = ps.metaindex[1:]
+		ps.mrHeadersBefore += mr.BlockHeadersCount
 		if ps.BlockRef.bh.TSID.Less(&mr.TSID) {
 			logger.Panicf("BUG: invariant violation: ps.BlockRef.bh.TSID cannot be smaller than mr.TSID; got %+v vs %+v", &ps.BlockRef.bh.TSID, &mr.TSID)
 		}
@@ -193,6 +215,10 @@ func (ps *partSearch) nextBHS() bool {
 		}
 		ib := b.(*indexBlock)
 		ps.bhs = ib.bhs
+		// mr.BlockHeadersCount has been added to ps.mrHeadersBefore above, so subtract it back,
+		// since the headers from mr aren't processed yet.
+		ps.bhsBase = ps.mrHeadersBefore - mr.BlockHeadersCount
+		ps.bhsLen = uint32(len(ps.bhs))
 		return true
 	}
 
@@ -300,6 +326,7 @@ func (ps *partSearch) searchBHS() bool {
 		// Found the tsid block with the matching timestamp range.
 		// Read it.
 		ps.BlockRef.init(ps.p, bh)
+		ps.BlockRef.blockIdx = ps.bhsBase + ps.bhsLen - uint32(len(bhs))
 
 		ps.bhs = bhs[1:]
 		return true

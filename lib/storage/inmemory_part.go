@@ -17,8 +17,12 @@ type inmemoryPart struct {
 
 	timestampsData chunkedbuffer.Buffer
 	valuesData     chunkedbuffer.Buffer
-	indexData      chunkedbuffer.Buffer
-	metaindexData  chunkedbuffer.Buffer
+
+	// seqsData contains the write sequence numbers of the samples.
+	// See write_seqs.go.
+	seqsData      chunkedbuffer.Buffer
+	indexData     chunkedbuffer.Buffer
+	metaindexData chunkedbuffer.Buffer
 
 	creationTime uint64
 }
@@ -29,6 +33,7 @@ func (mp *inmemoryPart) Reset() {
 
 	mp.timestampsData.Reset()
 	mp.valuesData.Reset()
+	mp.seqsData.Reset()
 	mp.indexData.Reset()
 	mp.metaindexData.Reset()
 
@@ -49,6 +54,10 @@ func (mp *inmemoryPart) MustStoreToDisk(path string) {
 	psw.Add(valuesPath, &mp.valuesData)
 	psw.Add(indexPath, &mp.indexData)
 	psw.Add(metaindexPath, &mp.metaindexData)
+	if mp.ph.HasWriteSeqs {
+		seqsPath := filepath.Join(path, seqsFilename)
+		psw.Add(seqsPath, &mp.seqsData)
+	}
 	psw.Run()
 
 	mp.ph.MustWriteMetadata(path)
@@ -75,11 +84,15 @@ func (mp *inmemoryPart) InitFromRows(rows []rawRow) {
 // It is unsafe reusing mp while the returned part is in use.
 func (mp *inmemoryPart) NewPart() *part {
 	size := mp.size()
-	return newPart(&mp.ph, "", size, mp.metaindexData.NewReader(), &mp.timestampsData, &mp.valuesData, &mp.indexData)
+	var seqsFile fs.MustReadAtCloser
+	if mp.ph.HasWriteSeqs {
+		seqsFile = &mp.seqsData
+	}
+	return newPart(&mp.ph, "", size, mp.metaindexData.NewReader(), &mp.timestampsData, &mp.valuesData, &mp.indexData, seqsFile, uint64(mp.seqsData.Len()))
 }
 
 func (mp *inmemoryPart) size() uint64 {
-	return uint64(mp.timestampsData.SizeBytes() + mp.valuesData.SizeBytes() + mp.indexData.SizeBytes() + mp.metaindexData.SizeBytes())
+	return uint64(mp.timestampsData.SizeBytes() + mp.valuesData.SizeBytes() + mp.indexData.SizeBytes() + mp.metaindexData.SizeBytes() + mp.seqsData.SizeBytes())
 }
 
 func getInmemoryPart() *inmemoryPart {

@@ -42,6 +42,12 @@ func Parse(r io.Reader, encoding string, callback func(rows []vmimport.Row) erro
 		uw.ctx = ctx
 		uw.callback = callback
 		uw.reqBuf, ctx.reqBuf = ctx.reqBuf, uw.reqBuf
+		// The callback for the block must be called after the callback for the previous block
+		// from the same request is finished, so the samples are written to the storage
+		// in the order they are present in the request.
+		uw.prevCallbackDone = ctx.prevCallbackDone
+		uw.callbackDone = make(chan struct{})
+		ctx.prevCallbackDone = uw.callbackDone
 		ctx.wg.Add(1)
 		protoparserutil.ScheduleUnmarshalWork(uw)
 	}
@@ -83,6 +89,10 @@ type streamContext struct {
 	wg              sync.WaitGroup
 	callbackErrLock sync.Mutex
 	callbackErr     error
+
+	// prevCallbackDone is closed when the callback for the previous block from the same
+	// request is finished. It is nil for the first block in the request.
+	prevCallbackDone chan struct{}
 }
 
 func (ctx *streamContext) Error() error {
@@ -105,6 +115,7 @@ func (ctx *streamContext) reset() {
 	ctx.tailBuf = ctx.tailBuf[:0]
 	ctx.err = nil
 	ctx.callbackErr = nil
+	ctx.prevCallbackDone = nil
 }
 
 func getStreamContext(r io.Reader) *streamContext {
@@ -130,16 +141,30 @@ type unmarshalWork struct {
 	ctx      *streamContext
 	callback func(rows []vmimport.Row) error
 	reqBuf   []byte
+
+	// prevCallbackDone is closed when the callback for the previous block from the same
+	// request is finished. callbackDone is closed when the callback for this block is finished.
+	prevCallbackDone <-chan struct{}
+	callbackDone     chan struct{}
 }
 
 func (uw *unmarshalWork) reset() {
 	uw.rows.Reset()
 	uw.ctx = nil
 	uw.callback = nil
+	uw.prevCallbackDone = nil
+	uw.callbackDone = nil
 	uw.reqBuf = uw.reqBuf[:0]
 }
 
 func (uw *unmarshalWork) runCallback(rows []vmimport.Row) {
+	// Wait for the callback for the previous block from the same request.
+	// The callback for the previous block closes its channel even if it returns an error.
+	if uw.prevCallbackDone != nil {
+		<-uw.prevCallbackDone
+	}
+	defer close(uw.callbackDone)
+
 	ctx := uw.ctx
 	if err := uw.callback(rows); err != nil {
 		ctx.callbackErrLock.Lock()

@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,4 +206,165 @@ func TestStorageDedupKeepsLastWrittenSample(t *testing.T) {
 	// The de-duplication is disabled: all the samples are kept in the write order.
 	f(t, singleTs, single(5), singleTs, single(2), false, false, []int64{0, 0}, []float64{5, 2})
 	f(t, singleTs, single(2), singleTs, single(5), false, false, []int64{0, 0}, []float64{2, 5})
+}
+
+// TestStorageReadsWriteOrderFromManyBlocks verifies that the write sequence numbers are read
+// from the seqs file for the blocks with any ordinal number in a part (with several index blocks),
+// after the data are persisted to disk and after the merge.
+func TestStorageReadsWriteOrderFromManyBlocks(t *testing.T) {
+	defer SetDedupInterval(0)
+	defer os.RemoveAll(t.Name())
+	SetDedupInterval(time.Second)
+
+	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
+	tr := TimeRange{MinTimestamp: ts - 1, MaxTimestamp: ts + 60_000}
+	opts := OpenOptions{
+		Retention:       time.Hour,
+		FutureRetention: time.Duration(math.MaxInt64),
+	}
+	path := t.Name()
+	const series = 300
+
+	// Every series has its own block with 3 samples: two samples at the same timestamp
+	// and one sample at the next timestamp. The constant values are used on purpose,
+	// since such blocks have empty values data.
+	var mrs []MetricRow
+	for i := 0; i < series; i++ {
+		metric := fmt.Sprintf("writeorder_%d", i)
+		mrs = append(mrs, newWriteOrderRows(metric, ts, []int64{0, 0, 20_000}, []float64{5, 2, 1})...)
+	}
+	s := MustOpenStorage(path, opts)
+	s.AddRows(mrs, defaultPrecisionBits)
+	s.DebugFlush()
+	s.MustClose()
+
+	f := func() {
+		t.Helper()
+		tfs := NewTagFilters()
+		if err := tfs.Add([]byte("__name__"), []byte(".*"), false, true); err != nil {
+			t.Fatalf("unexpected error in TagFilters.Add: %v", err)
+		}
+		var sr Search
+		sr.Init(noDeadlineContext, nil, s, []*TagFilters{tfs}, tr, 1e5)
+		defer sr.MustClose()
+		namesSeen := 0
+		for sr.NextMetricBlock(noDeadlineContext) {
+			var b Block
+			sr.MetricBlockRef.BlockRef.MustReadBlock(&b)
+			if err := b.UnmarshalData(); err != nil {
+				t.Fatalf("cannot unmarshal block for %s: %s", sr.MetricBlockRef.MetricName, err)
+			}
+			if len(b.seqs) != len(b.values) {
+				t.Fatalf("unexpected number of seqs for %s; got %d; want %d", sr.MetricBlockRef.MetricName, len(b.seqs), len(b.values))
+			}
+			for i, seq := range b.seqs {
+				if seq == 0 {
+					t.Fatalf("missing write sequence number for the sample #%d in the block for %s", i, sr.MetricBlockRef.MetricName)
+				}
+			}
+			// The last written sample (2) must win over the first written sample (5) at the same timestamp.
+			timestamps, values, seqs := b.AppendRowsWithTimeRangeFilterSeq(nil, nil, nil, tr)
+			timestamps, values = DeduplicateSamplesWithSeq(timestamps, values, seqs, time.Second.Milliseconds())
+			if len(values) != 2 || values[0] != 2 || values[1] != 1 {
+				t.Fatalf("unexpected samples for %s; got timestamps=%d, values=%v; want 2 values: [2 1]", sr.MetricBlockRef.MetricName, timestamps, values)
+			}
+			namesSeen++
+		}
+		if err := sr.Error(); err != nil {
+			t.Fatalf("unexpected error when searching for the samples: %s", err)
+		}
+		if namesSeen != series {
+			t.Fatalf("unexpected number of the metrics found; got %d; want %d", namesSeen, series)
+		}
+	}
+
+	// The data are read from the persisted parts with several index blocks.
+	s = MustOpenStorage(path, opts)
+	f()
+	// The data are read from the merged part.
+	if err := s.ForceMergePartitions(""); err != nil {
+		t.Fatalf("ForceMergePartitions() failed unexpectedly: %s", err)
+	}
+	f()
+	s.MustClose()
+}
+
+// TestStorageReadsPartsWithoutWriteSeqs verifies that the parts without the write sequence numbers
+// (they are written by the binaries without this feature) are read, merged and closed properly,
+// and that the samples in them are treated as the oldest ones.
+func TestStorageReadsPartsWithoutWriteSeqs(t *testing.T) {
+	defer SetDedupInterval(0)
+	defer os.RemoveAll(t.Name())
+	SetDedupInterval(time.Second)
+
+	ts := time.Now().Add(-10 * time.Minute).UnixMilli()
+	tr := TimeRange{MinTimestamp: ts - 1, MaxTimestamp: ts + 60_000}
+	opts := OpenOptions{
+		Retention:       time.Hour,
+		FutureRetention: time.Duration(math.MaxInt64),
+	}
+	path := t.Name()
+
+	// Write the sample 5 and persist it to disk.
+	s := MustOpenStorage(path, opts)
+	s.AddRows(newWriteOrderRows("first", ts, []int64{0}, []float64{5}), defaultPrecisionBits)
+	s.DebugFlush()
+	s.MustClose()
+
+	// Remove the write sequence numbers from all the parts, so they look like the parts
+	// written by the binaries without the write sequence numbers.
+	metadataPath := filepath.Join(path, "data")
+	err := filepath.Walk(metadataPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || info.Name() != "metadata.json" {
+			return nil
+		}
+		if strings.Contains(path, "indexdb") {
+			// The parts of the indexdb have no write sequence numbers.
+			return nil
+		}
+		if err := os.Remove(filepath.Join(filepath.Dir(path), "seqs.bin")); err != nil {
+			return fmt.Errorf("cannot remove seqs.bin: %w", err)
+		}
+		metadata, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("cannot read metadata: %w", err)
+		}
+		metadata = bytes.ReplaceAll(metadata, []byte(`,"hasWriteSeqs":true`), nil)
+		if err := os.WriteFile(path, metadata, 0o644); err != nil {
+			return fmt.Errorf("cannot write metadata: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("cannot remove the write sequence numbers from the parts: %s", err)
+	}
+
+	// The sample without the write sequence number is the oldest one, so any other sample
+	// written later at the same timestamp wins.
+	s = MustOpenStorage(path, opts)
+	s.AddRows(newWriteOrderRows("first", ts, []int64{0}, []float64{2}), defaultPrecisionBits)
+	s.DebugFlush()
+	_, values := searchWriteOrderSamples(t, s, "first", tr, true)
+	if len(values) != 1 {
+		t.Fatalf("unexpected number of samples; got %d; want 1", len(values))
+	}
+	if value := values[0]; value != 2 {
+		t.Fatalf("unexpected value for the sample without write sequence numbers; got %v; want 2", value)
+	}
+	// The merged part gets the write sequence numbers and must be closed without errors.
+	if err := s.ForceMergePartitions(""); err != nil {
+		t.Fatalf("ForceMergePartitions() failed unexpectedly: %s", err)
+	}
+	s.MustClose()
+
+	s = MustOpenStorage(path, opts)
+	defer s.MustClose()
+	_, values = searchWriteOrderSamples(t, s, "first", tr, true)
+	if len(values) != 1 {
+		t.Fatalf("unexpected number of samples after the merge; got %d; want 1", len(values))
+	}
+	if value := values[0]; value != 2 {
+		t.Fatalf("unexpected value after the merge; got %v; want 2", value)
+	}
+
 }

@@ -32,10 +32,9 @@ type partHeader struct {
 	// MinDedupInterval is minimal dedup interval in milliseconds across all the blocks in the part.
 	MinDedupInterval int64
 
-	// HasWriteSeqs is set to true if the values file in the part contains
-	// the write sequence numbers for the samples after every values block
-	// (the sequence numbers can be empty for some blocks).
-	// See blockStreamWriter.WriteExternalBlock for details.
+	// HasWriteSeqs is set to true if the part contains the file with the write sequence
+	// numbers of the samples (seqsFilename). See write_seqs.go for details.
+	// VictoriaMetrics without the write order tracking ignores that file.
 	HasWriteSeqs bool `json:"hasWriteSeqs,omitempty"`
 }
 

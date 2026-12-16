@@ -3,6 +3,7 @@ package storage
 import (
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/blockcache"
@@ -42,6 +43,15 @@ type part struct {
 	valuesFile     fs.MustReadAtCloser
 	indexFile      fs.MustReadAtCloser
 
+	// seqsFile contains the write sequence numbers of the samples.
+	// It is nil for the parts without the write order tracking.
+	// See write_seqs.go.
+	seqsFile fs.MustReadAtCloser
+	seqsSize uint64
+
+	// seqsDir caches the directory of the seqs file. See getSeqsDir.
+	seqsDir atomic.Pointer[[]byte]
+
 	metaindex          []metaindexRow
 	metaindexSizeBytes uint64
 }
@@ -80,15 +90,24 @@ func mustOpenFilePart(path string) *part {
 
 	pro.Run()
 
-	size := timestampsSize + valuesSize + indexSize + metaindexSize
-	return newPart(&ph, path, size, metaindexFile, timestampsFile, valuesFile, indexFile)
+	var seqsFile fs.MustReadAtCloser
+	var seqsSize uint64
+	if ph.HasWriteSeqs {
+		seqsPath := filepath.Join(path, seqsFilename)
+		pro.Add(seqsPath, &seqsFile, &seqsSize, true)
+		pro.Run()
+	}
+
+	size := timestampsSize + valuesSize + indexSize + metaindexSize + seqsSize
+	return newPart(&ph, path, size, metaindexFile, timestampsFile, valuesFile, indexFile, seqsFile, seqsSize)
 }
 
 // newPart returns new part initialized with the given arguments.
 //
 // The returned part calls MustClose on all the files passed to newPart
 // when calling part.MustClose.
-func newPart(ph *partHeader, path string, size uint64, metaindexReader filestream.ReadCloser, timestampsFile, valuesFile, indexFile fs.MustReadAtCloser) *part {
+// seqsFile can be nil, if the part has no write sequence numbers for the samples.
+func newPart(ph *partHeader, path string, size uint64, metaindexReader filestream.ReadCloser, timestampsFile, valuesFile, indexFile, seqsFile fs.MustReadAtCloser, seqsSize uint64) *part {
 	metaindex, err := unmarshalMetaindexRows(nil, metaindexReader)
 	if err != nil {
 		logger.Panicf("FATAL: cannot unmarshal metaindex data from %q: %s", path, err)
@@ -102,6 +121,8 @@ func newPart(ph *partHeader, path string, size uint64, metaindexReader filestrea
 	p.timestampsFile = timestampsFile
 	p.valuesFile = valuesFile
 	p.indexFile = indexFile
+	p.seqsFile = seqsFile
+	p.seqsSize = seqsSize
 	p.metaindex = metaindex
 	p.metaindexSizeBytes = metaindexSizeBytes(metaindex)
 
@@ -124,6 +145,10 @@ func (p *part) MustClose() {
 		p.timestampsFile,
 		p.valuesFile,
 		p.indexFile,
+	}
+	// The seqs file is missing in the parts written by the binaries without the write sequence numbers.
+	if p.seqsFile != nil {
+		cs = append(cs, p.seqsFile)
 	}
 	fs.MustCloseParallel(cs)
 

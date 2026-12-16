@@ -23,6 +23,11 @@ import (
 type BlockRef struct {
 	p  *part
 	bh blockHeader
+
+	// blockIdx is the ordinal number of the block in the part: the blocks are numbered
+	// in the order of their headers in index.bin. It is used for locating the write
+	// sequence numbers of the samples in the seqs file. See write_seqs.go.
+	blockIdx uint32
 }
 
 func (br *BlockRef) reset() {
@@ -33,6 +38,7 @@ func (br *BlockRef) reset() {
 func (br *BlockRef) init(p *part, bh *blockHeader) {
 	br.p = p
 	br.bh = *bh
+	br.blockIdx = 0
 }
 
 // Init initializes br from pr and data
@@ -78,27 +84,22 @@ func (br *BlockRef) MustReadBlock(dst *Block) {
 	dst.timestampsData = bytesutil.ResizeNoCopyMayOverallocate(dst.timestampsData, int(br.bh.TimestampsBlockSize))
 	br.p.timestampsFile.MustReadAt(dst.timestampsData, int64(br.bh.TimestampsBlockOffset))
 
-	valuesSize := int(br.bh.ValuesBlockSize)
-	readSeqs := br.p.ph.HasWriteSeqs && isDedupEnabled()
-	if readSeqs {
-		// The write sequence numbers are stored right after the values block
-		// (see blockStreamWriter.WriteExternalBlock). Read them together with the values,
-		// so a single read is needed. The seqs are needed only for the de-duplication.
-		valuesSize += 4
-	}
-	valuesData := bytesutil.ResizeNoCopyMayOverallocate(dst.valuesData, valuesSize)
+	valuesData := bytesutil.ResizeNoCopyMayOverallocate(dst.valuesData, int(br.bh.ValuesBlockSize))
 	br.p.valuesFile.MustReadAt(valuesData, int64(br.bh.ValuesBlockOffset))
-	dst.valuesData = valuesData[:int(br.bh.ValuesBlockSize)]
+	dst.valuesData = valuesData
 
-	if readSeqs {
-		seqsSize := encoding.UnmarshalUint32(valuesData[int(br.bh.ValuesBlockSize):])
-		if seqsSize > 2*maxBlockSize {
-			logger.Panicf("FATAL: invalid seqs block size in part %q at offset %d; got %d; it mustn't exceed %d",
-				br.p.path, br.bh.ValuesBlockOffset, seqsSize, 2*maxBlockSize)
-		}
+	if br.p.ph.HasWriteSeqs && isDedupEnabled() {
+		// Read the write sequence numbers of the samples from the seqs file.
+		// They are needed only for the de-duplication. See write_seqs.go.
+		seqsDir := br.p.getSeqsDir()
+		seqsOffset, seqsSize := findSeqsRecord(seqsDir, br.blockIdx)
 		if seqsSize > 0 {
+			if seqsSize > 2*maxBlockSize {
+				logger.Panicf("FATAL: invalid seqs block size in part %q at offset %d; got %d; it mustn't exceed %d",
+					br.p.path, br.bh.ValuesBlockOffset, seqsSize, 2*maxBlockSize)
+			}
 			dst.seqsData = bytesutil.ResizeNoCopyMayOverallocate(dst.seqsData, int(seqsSize))
-			br.p.valuesFile.MustReadAt(dst.seqsData, int64(br.bh.ValuesBlockOffset+uint64(br.bh.ValuesBlockSize)+4))
+			br.p.seqsFile.MustReadAt(dst.seqsData, int64(seqsOffset+4))
 		}
 	}
 }
@@ -136,10 +137,17 @@ func (mb *MetricBlock) CopyFrom(src *MetricBlock) {
 // MarshalBlock marshals b to dst.
 //
 // b.MarshalData must be called on b before calling MarshalBlock.
+//
+// The write sequence numbers are appended after the values data if they are available.
+// They are available only for the parts with the write sequence numbers, so blocks
+// without them are marshaled exactly like before the write sequence numbers were added.
 func MarshalBlock(dst []byte, b *Block) []byte {
 	dst = b.bh.Marshal(dst)
 	dst = encoding.MarshalBytes(dst, b.timestampsData)
 	dst = encoding.MarshalBytes(dst, b.valuesData)
+	if len(b.seqsData) > 0 {
+		dst = encoding.MarshalBytes(dst, b.seqsData)
+	}
 	return dst
 }
 
@@ -179,6 +187,18 @@ func UnmarshalBlock(dst *Block, src []byte) ([]byte, error) {
 	}
 	src = src[nSize:]
 	dst.valuesData = append(dst.valuesData[:0], vd...)
+
+	// The write sequence numbers are optional for backward compatibility with the data,
+	// which were marshaled without them.
+	dst.seqsData = dst.seqsData[:0]
+	if len(src) > 0 {
+		sd, nSize := encoding.UnmarshalBytes(src)
+		if nSize <= 0 {
+			return src, fmt.Errorf("cannot unmarshal seqsData")
+		}
+		src = src[nSize:]
+		dst.seqsData = append(dst.seqsData[:0], sd...)
+	}
 
 	return src, nil
 }

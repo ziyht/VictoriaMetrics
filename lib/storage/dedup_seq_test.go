@@ -254,3 +254,80 @@ func TestRawRowsSortByWriteOrder(t *testing.T) {
 	// so only the row with the timestamp 1000 is left. The last written row with this timestamp wins.
 	f(true, []int64{4}, []int64{4})
 }
+
+func TestSeqsDirectory(t *testing.T) {
+	f := func(blocksCount int) {
+		t.Helper()
+		var seqsDir []byte
+		var seqsOffset uint64
+		for i := 0; i < blocksCount; i++ {
+			seqsSize := uint32(i%7 + 1)
+			seqsDir = appendSeqsDirEntry(seqsDir, seqsOffset, seqsSize)
+			seqsOffset += uint64(seqsSize) + 4
+		}
+		if len(seqsDir) != blocksCount*seqsDirEntrySize {
+			t.Fatalf("unexpected directory size; got %d; want %d", len(seqsDir), blocksCount*seqsDirEntrySize)
+		}
+		seqsOffset = 0
+		for i := 0; i < blocksCount; i++ {
+			wantSize := uint32(i%7 + 1)
+			gotOffset, gotSize := findSeqsRecord(seqsDir, uint32(i))
+			if gotOffset != seqsOffset || gotSize != wantSize {
+				t.Fatalf("unexpected record for the block #%d; got offset=%d, size=%d; want offset=%d, size=%d",
+					i, gotOffset, gotSize, seqsOffset, wantSize)
+			}
+			seqsOffset += uint64(wantSize) + 4
+		}
+	}
+	f(1)
+	f(2)
+	f(17)
+}
+
+// TestMarshalBlockWithSeqs verifies that the write sequence numbers are stored in the block
+// when it is passed from the storage to the query side, and that the blocks without them
+// are marshaled and unmarshaled like before.
+func TestMarshalBlockWithSeqs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		seqs    []uint64
+		unknown bool
+	}{
+		{name: "with seqs", seqs: []uint64{1, 3, 2}},
+		{name: "without seqs", seqs: []uint64{0, 0, 0}, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tsid TSID
+			tsid.MetricID = 1
+			var b Block
+			b.init(&tsid, []int64{1, 2, 3}, []int64{5, 6, 7}, tc.seqs, 0, 64)
+			b.MarshalData(0, 0)
+			src := MarshalBlock(nil, &b)
+
+			var dst Block
+			tail, err := UnmarshalBlock(&dst, src)
+			if err != nil {
+				t.Fatalf("UnmarshalBlock() failed unexpectedly: %s", err)
+			}
+			if len(tail) != 0 {
+				t.Fatalf("unexpected tail after UnmarshalBlock(); got %d bytes; want 0", len(tail))
+			}
+			if err := dst.UnmarshalData(); err != nil {
+				t.Fatalf("UnmarshalData() failed unexpectedly: %s", err)
+			}
+			// The write sequence numbers are not stored when they are unknown (all zeros).
+			wantSeqs := tc.seqs
+			if tc.unknown {
+				wantSeqs = nil
+			}
+			if len(dst.seqs) != len(wantSeqs) {
+				t.Fatalf("unexpected number of seqs after UnmarshalBlock(); got %d; want %d", len(dst.seqs), len(wantSeqs))
+			}
+			for i, seq := range wantSeqs {
+				if dst.seqs[i] != seq {
+					t.Fatalf("unexpected seq for the sample #%d; got %d; want %d", i, dst.seqs[i], seq)
+				}
+			}
+		})
+	}
+}

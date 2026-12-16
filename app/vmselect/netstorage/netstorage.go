@@ -19,6 +19,7 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/decimal"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fasttime"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/flagutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
@@ -632,14 +633,17 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
 		tsNext := sbNext.Timestamps[sbNext.NextIdx]
 		topNextIdx := top.NextIdx
 		if n := equalSamplesPrefix(top, sbNext); n > 0 && dedupInterval > 0 {
-			// Skip n replicated samples at top if deduplication is enabled.
-			// The skipped samples are replaced with the identical samples from sbNext.
-			// Transfer the biggest write sequence number to them, so the last written
-			// sample wins during the de-duplication.
+			// Skip n samples with the same timestamps at top if deduplication is enabled.
+			// The skipped samples are replaced with the samples from sbNext, so the samples
+			// with the same timestamp from these two blocks must be resolved here:
+			// the last written sample wins. A non-stale sample always wins over
+			// the stale marker, like in storage.DeduplicateSamplesWithSeq.
 			for k := range n {
-				if seq := top.Seqs[topNextIdx+k]; seq > sbNext.Seqs[sbNext.NextIdx+k] {
-					sbNext.Seqs[sbNext.NextIdx+k] = seq
-				}
+				topIdx := topNextIdx + k
+				nextIdx := sbNext.NextIdx + k
+				v, seq := chooseSample(top.Values[topIdx], top.Seqs[topIdx], sbNext.Values[nextIdx], sbNext.Seqs[nextIdx])
+				sbNext.Values[nextIdx] = v
+				sbNext.Seqs[nextIdx] = seq
 			}
 			top.NextIdx = topNextIdx + n
 			dedupSamples += n
@@ -1332,4 +1336,31 @@ func ResetMetricNamesStats(ctx context.Context, qt *querytracer.Tracer) error {
 	qt = qt.NewChild("reset metric names usage stats")
 	defer qt.Done()
 	return vmstorage.VMSelectAPI.ResetMetricNamesUsageStats(ctx, qt)
+}
+
+// chooseSample returns the value and the write sequence number of the sample to keep
+// among two samples with the same timestamp.
+//
+// A non-stale value always wins over the stale marker (see https://github.com/VictoriaMetrics/VictoriaMetrics/issues/10196).
+// Otherwise the last written sample wins, i.e. the sample with the bigger write sequence number.
+// The maximum value is kept if the write sequence numbers are the same
+// (usually this means that the write order is unknown, i.e. both are zero).
+func chooseSample(v1 float64, seq1 uint64, v2 float64, seq2 uint64) (float64, uint64) {
+	stale1 := decimal.IsStaleNaN(v1)
+	stale2 := decimal.IsStaleNaN(v2)
+	switch {
+	case stale1 != stale2:
+		if stale1 {
+			return v2, seq2
+		}
+		return v1, seq1
+	case seq1 > seq2:
+		return v1, seq1
+	case seq1 < seq2:
+		return v2, seq2
+	case v1 > v2:
+		return v1, seq1
+	default:
+		return v2, seq2
+	}
 }

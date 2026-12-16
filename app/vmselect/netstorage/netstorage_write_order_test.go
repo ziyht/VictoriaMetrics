@@ -1,8 +1,11 @@
 package netstorage
 
 import (
+	"math"
 	"reflect"
 	"testing"
+
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/decimal"
 )
 
 // TestMergeSortBlocksWithSeq verifies that the last written sample is kept among the samples
@@ -15,7 +18,8 @@ func TestMergeSortBlocksWithSeq(t *testing.T) {
 		sbh.sbs = append(sbh.sbs[:0], blocks...)
 		mergeSortBlocks(&result, sbh, dedupInterval)
 		putSortBlocksHeap(sbh)
-		if !reflect.DeepEqual(result.Values, valuesExpected) {
+		// NaN values are compared by their bit patterns, so the stale markers are compared properly.
+		if !reflect.DeepEqual(valuesToBits(result.Values), valuesToBits(valuesExpected)) {
 			t.Fatalf("unexpected values for dedupInterval=%d;\ngot\n%v\nwant\n%v", dedupInterval, result.Values, valuesExpected)
 		}
 		if len(result.Timestamps) != len(valuesExpected) {
@@ -58,6 +62,50 @@ func TestMergeSortBlocksWithSeq(t *testing.T) {
 		newBlock([]int64{100}, []float64{5}, []uint64{1}),
 	}, []float64{5})
 
+	// A non-stale sample always wins over the stale marker with the same timestamp
+	// from another block, regardless of the write order (see issue 10196).
+	// This is the same rule as in storage.DeduplicateSamplesWithSeq.
+	for _, staleFirst := range []bool{false, true} {
+		staleSeq, valueSeq := uint64(2), uint64(1)
+		if staleFirst {
+			staleSeq, valueSeq = 1, 2
+		}
+		f(1, []*sortBlock{
+			newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{staleSeq}),
+			newBlock([]int64{100}, []float64{2}, []uint64{valueSeq}),
+		}, []float64{2})
+		f(1, []*sortBlock{
+			newBlock([]int64{100}, []float64{2}, []uint64{valueSeq}),
+			newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{staleSeq}),
+		}, []float64{2})
+		// The stale markers with an unknown write order don't replace the regular values.
+		f(1, []*sortBlock{
+			newBlock([]int64{100}, []float64{decimal.StaleNaN}, nil),
+			newBlock([]int64{100}, []float64{2}, []uint64{1}),
+		}, []float64{2})
+		f(1, []*sortBlock{
+			newBlock([]int64{100}, []float64{2}, []uint64{1}),
+			newBlock([]int64{100}, []float64{decimal.StaleNaN}, nil),
+		}, []float64{2})
+	}
+	// The stale marker is kept if all the samples with the same timestamp are stale markers.
+	f(1, []*sortBlock{
+		newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{1}),
+		newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{2}),
+	}, []float64{decimal.StaleNaN})
+	// The last written sample wins among several samples from distinct blocks,
+	// when the stale markers are mixed with the regular values.
+	f(1, []*sortBlock{
+		newBlock([]int64{100}, []float64{5}, []uint64{3}),
+		newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{4}),
+		newBlock([]int64{100}, []float64{2}, []uint64{5}),
+	}, []float64{2})
+	f(1, []*sortBlock{
+		newBlock([]int64{100}, []float64{2}, []uint64{5}),
+		newBlock([]int64{100}, []float64{decimal.StaleNaN}, []uint64{4}),
+		newBlock([]int64{100}, []float64{5}, []uint64{3}),
+	}, []float64{2})
+
 	// The samples with the same timestamp are located in a single block.
 	f(1, []*sortBlock{
 		newBlock([]int64{100, 100}, []float64{5, 2}, []uint64{1, 2}),
@@ -92,4 +140,13 @@ func TestMergeSortBlocksWithSeq(t *testing.T) {
 		newBlock([]int64{100}, []float64{5}, []uint64{1}),
 		newBlock([]int64{100}, []float64{2}, []uint64{2}),
 	}, []float64{5, 2})
+}
+
+// valuesToBits returns the bit patterns of the values. It is used for comparing NaN values.
+func valuesToBits(values []float64) []uint64 {
+	bits := make([]uint64, len(values))
+	for i, v := range values {
+		bits[i] = math.Float64bits(v)
+	}
+	return bits
 }

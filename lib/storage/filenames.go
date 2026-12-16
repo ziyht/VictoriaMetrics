@@ -1,9 +1,12 @@
 package storage
 
 const (
-	metaindexFilename  = "metaindex.bin"
-	indexFilename      = "index.bin"
-	valuesFilename     = "values.bin"
+	metaindexFilename = "metaindex.bin"
+	indexFilename     = "index.bin"
+	valuesFilename    = "values.bin"
+	// seqsFilename contains the write sequence numbers of the samples in the parts
+	// written with the write order tracking. See write_seqs.go.
+	seqsFilename       = "seqs.bin"
 	timestampsFilename = "timestamps.bin"
 	partsFilename      = "parts.json"
 	metadataFilename   = "metadata.json"
